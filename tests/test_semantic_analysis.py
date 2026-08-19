@@ -66,6 +66,7 @@ def test_krutrim_is_primary_provider_when_configured(tmp_path):
         vision_primary_provider="krutrim",
         krutrim_api_key="test-key",
         krutrim_vision_model="console-model-id",
+        vision_model="console-model-id",
     )
 
     provider = get_vision_provider(settings)
@@ -82,6 +83,7 @@ def test_krutrim_payload_uses_configured_model_and_two_labelled_images(tmp_path)
         krutrim_api_key="secret",
         krutrim_base_url="https://example.krutrim.test/v1",
         krutrim_vision_model="verified-from-console",
+        vision_model="verified-from-console",
     )
     provider = KrutrimVisionProvider(settings)
     images = [
@@ -244,6 +246,223 @@ def test_normalizes_scene_objects_provider_shape(tmp_path):
     assert "MODEL_OUTPUT_NORMALIZED_FROM_SCENE_OBJECTS" in normalized["warnings"]
 
 
+def test_normalizes_payload_strips_null_server_computed_fields(tmp_path):
+    settings = _settings(tmp_path)
+    payload = {
+        "schema_version": "1.1",
+        "analysis_id": "analysis-test",
+        "scene": {
+            "view_type": "elevation",
+            "room_type": "kitchen",
+            "overall_description": "Kitchen",
+            "visual_quality": "high",
+        },
+        "objects": [],
+        "model_metadata": {
+            "provider": "google",
+            "model": "gemma-2-27b",
+            "prompt_version": "1.1",
+            "schema_version": "1.1",
+        },
+        "validation_artifacts": None,
+        "readiness": None,
+        "quality": None,
+        "warning_categories": None,
+        "measurement_usable": None,
+    }
+
+    normalized = _normalize_scene_payload(payload, analysis_id="analysis-test", settings=settings)
+
+    assert "validation_artifacts" not in normalized
+    assert "readiness" not in normalized
+    assert "quality" not in normalized
+    assert "warning_categories" not in normalized
+    assert "measurement_usable" not in normalized
+
+
+def test_semantic_scene_accepts_null_validation_artifacts_from_model():
+    from app.schemas.semantic import SemanticScene
+
+    scene = SemanticScene.model_validate(
+        {
+            "schema_version": "1.1",
+            "analysis_id": "analysis-test",
+            "scene": {
+                "view_type": "elevation",
+                "room_type": "kitchen",
+                "overall_description": "Kitchen",
+                "visual_quality": "high",
+            },
+            "objects": [],
+            "model_metadata": {
+                "provider": "google",
+                "model": "gemma-2-27b",
+                "prompt_version": "1.1",
+                "schema_version": "1.1",
+            },
+            "validation_artifacts": None,
+            "warning_categories": None,
+        }
+    )
+
+    assert scene.validation_artifacts.semantic_validation_report is None
+    assert scene.warning_categories.source_geometry == []
+
+
+def test_semantic_scene_accepts_null_object_attributes_from_model():
+    from app.schemas.semantic import SemanticScene
+
+    scene = SemanticScene.model_validate(
+        {
+            "schema_version": "1.1",
+            "analysis_id": "analysis-test",
+            "scene": {
+                "view_type": "elevation",
+                "room_type": "kitchen",
+                "overall_description": "Kitchen",
+                "visual_quality": "high",
+            },
+            "objects": [
+                {
+                    "id": "sink_1",
+                    "object_type": "sink",
+                    "label": "Sink",
+                    "visibility": "visible",
+                    "confidence": 0.9,
+                    "bbox": {"x": 0.1, "y": 0.2, "width": 0.2, "height": 0.2},
+                    "position": {"horizontal": "center", "vertical": "middle"},
+                    "attributes": None,
+                }
+            ],
+            "model_metadata": {
+                "provider": "google",
+                "model": "gemma-2-27b",
+                "prompt_version": "1.1",
+                "schema_version": "1.1",
+            },
+        }
+    )
+
+    assert scene.objects[0].attributes.color is None
+    assert scene.objects[0].attributes.material is None
+
+
+def test_normalize_scene_payload_fixes_null_object_attributes(tmp_path):
+    settings = _settings(tmp_path)
+    payload = {
+        "schema_version": "1.1",
+        "analysis_id": "analysis-test",
+        "scene": {
+            "view_type": "elevation",
+            "room_type": "kitchen",
+            "overall_description": "Kitchen",
+            "visual_quality": "high",
+        },
+        "objects": [
+            {
+                "id": "sink_1",
+                "object_type": "sink",
+                "label": "Sink",
+                "visibility": "visible",
+                "confidence": 0.9,
+                "bbox": {"x": 0.1, "y": 0.2, "width": 0.2, "height": 0.2},
+                "position": {"horizontal": "center", "vertical": "middle"},
+                "attributes": None,
+            }
+        ],
+        "model_metadata": {
+            "provider": "google",
+            "model": "gemma-2-27b",
+            "prompt_version": "1.1",
+            "schema_version": "1.1",
+        },
+    }
+
+    normalized = _normalize_scene_payload(payload, analysis_id="analysis-test", settings=settings)
+
+    assert normalized["objects"][0]["attributes"] == {"color": None, "material": None, "style": None}
+
+
+def test_finalize_scene_accepts_model_payload_with_null_validation_artifacts(tmp_path):
+    from app.services.semantic_analysis import _finalize_scene
+
+    settings = _settings(tmp_path)
+    analysis_id = "analysis-test"
+    analysis_dir = settings.processed_directory / analysis_id
+    analysis_dir.mkdir(parents=True)
+    _write_image(analysis_dir / "normalized.jpg")
+    gemma_input = {
+        "schema_version": "1.1",
+        "analysis_id": analysis_id,
+        "view_hint": "elevation",
+        "structural_regions": [
+            {
+                "id": "structural_region_1",
+                "bbox": {"x": 0.1, "y": 0.4, "width": 0.5, "height": 0.1},
+                "parent_id": None,
+                "children": [],
+            }
+        ],
+    }
+    (analysis_dir / "gemma_input.json").write_text(json.dumps(gemma_input), encoding="utf-8")
+    payload = {
+        "schema_version": "1.1",
+        "analysis_id": analysis_id,
+        "scene": {
+            "view_type": "elevation",
+            "room_type": "kitchen",
+            "overall_description": "Kitchen",
+            "visual_quality": "high",
+        },
+        "objects": [
+            {
+                "id": "countertop_1",
+                "object_type": "countertop",
+                "label": "Countertop",
+                "visibility": "visible",
+                "confidence": 0.95,
+                "region_ids": [],
+                "bbox": {"x": 0.1, "y": 0.4, "width": 0.5, "height": 0.1},
+                "bbox_source": "gemma_visual",
+                "position": {"horizontal": "center", "vertical": "middle"},
+                "attributes": {"color": None, "material": None, "style": None},
+                "evidence": ["visible countertop"],
+            }
+        ],
+        "relationships": [],
+        "validation_artifacts": None,
+        "readiness": None,
+        "quality": None,
+        "warning_categories": None,
+        "measurement_usable": None,
+        "model_metadata": {
+            "provider": "google",
+            "model": "gemma-2-27b",
+            "prompt_version": "1.1",
+            "schema_version": "1.1",
+        },
+    }
+
+    scene = _finalize_scene(
+        payload=payload,
+        analysis_id=analysis_id,
+        gemma_input=gemma_input,
+        analysis={"analysis_id": analysis_id},
+        settings=settings,
+        semantic_path=analysis_dir / "semantic_scene.json",
+        normalized_path=analysis_dir / "normalized.jpg",
+        provider_name="google",
+        model_name="gemma-2-27b",
+        idempotency_key="test-key",
+        attempts=1,
+        fallback_used=False,
+        primary_failure_category=None,
+    )
+
+    assert scene.validation_artifacts.semantic_validation_report == f"/files/{analysis_id}/semantic_validation_report.json"
+    assert (analysis_dir / "semantic_scene.json").exists()
+
+
 def _prepare_analysis(settings: Settings, ready: bool = True) -> str:
     analysis_id = "analysis-test"
     analysis_dir = settings.processed_directory / analysis_id
@@ -291,7 +510,7 @@ def _prepare_analysis_with_regions(settings: Settings, regions: list[dict], *, a
             "scale_source": "user_provided_wall_width",
             "measurement_confidence": measurement_confidence,
         },
-        "quality": {"structure_confidence": 0.2746, "visual_quality": "high"},
+        "quality": {"structure_confidence": 0.40, "visual_quality": "high"},
         "warnings": {
             "analysis": ["WORKING_AREA_TOUCHES_BORDER"],
             "measurement": ["MEASUREMENT_LOW_CONFIDENCE"],
@@ -431,8 +650,14 @@ def test_semantic_analysis_sends_two_images_and_context(tmp_path):
     assert (settings.processed_directory / analysis_id / "semantic_debug_annotated.jpg").exists()
     assert (settings.processed_directory / analysis_id / "components.json").exists()
     assert (settings.processed_directory / analysis_id / "visual_layout.json").exists()
+    assert (settings.processed_directory / analysis_id / "scene_plan.json").exists()
+    assert (settings.processed_directory / analysis_id / "scene_preview.jpg").exists()
     assert scene.validation_artifacts.components_json == f"/files/{analysis_id}/components.json"
     assert scene.validation_artifacts.visual_layout_json == f"/files/{analysis_id}/visual_layout.json"
+    assert scene.validation_artifacts.scene_plan_json == f"/files/{analysis_id}/scene_plan.json"
+    assert scene.validation_artifacts.scene_preview == f"/files/{analysis_id}/scene_preview.jpg"
+    assert scene.validation_artifacts.scene_preview_front == f"/files/{analysis_id}/scene_preview_front.jpg"
+    assert (settings.processed_directory / analysis_id / "scene_preview_front.jpg").exists()
 
 
 def test_semantic_analysis_infers_region_ids_from_evidence(tmp_path):
@@ -471,12 +696,18 @@ def test_cached_semantic_analysis_backfills_render_constraints(tmp_path):
     constraints_path.unlink()
     components_path.unlink()
     layout_path.unlink()
+    (settings.processed_directory / analysis_id / "scene_plan.json").unlink(missing_ok=True)
+    (settings.processed_directory / analysis_id / "scene_preview.jpg").unlink(missing_ok=True)
+    (settings.processed_directory / analysis_id / "scene_preview_front.jpg").unlink(missing_ok=True)
     asyncio.run(run_semantic_analysis(analysis_id, provider=provider, settings=settings))
 
     assert provider.calls == 1
     assert constraints_path.exists()
     assert components_path.exists()
     assert layout_path.exists()
+    assert (settings.processed_directory / analysis_id / "scene_plan.json").exists()
+    assert (settings.processed_directory / analysis_id / "scene_preview.jpg").exists()
+    assert (settings.processed_directory / analysis_id / "scene_preview_front.jpg").exists()
 
 
 def test_idempotency_key_distinguishes_provider_model(tmp_path):
@@ -502,7 +733,10 @@ def test_invalid_region_reference_is_removed(tmp_path):
 
     assert scene.objects[0].region_ids == []
     assert scene.objects[0].primary_region_id is None
-    assert scene.unmapped_objects[0].id == "object_001"
+    # sink is in MODEL_BBOX_FALLBACK_TYPES so it gets approximate model_bbox instead of unmapped
+    assert scene.objects[0].bbox_source == "model_bbox"
+    assert scene.objects[0].validation_status == "valid"
+    assert scene.unmapped_objects == []
     assert any(warning.startswith("INVALID_REGION_REFERENCE_REMOVED") for warning in scene.warnings)
 
 
@@ -941,3 +1175,115 @@ def test_idempotency_key_includes_validator_version(tmp_path):
 
     assert first.model_metadata.idempotency_key != second.model_metadata.idempotency_key
     assert provider.calls == 2
+
+
+def test_nested_wall_cabinet_container_is_peeled_to_adjacent_run(tmp_path):
+    settings = _settings(tmp_path)
+    analysis_id = _prepare_analysis_with_regions(
+        settings,
+        [
+            _region("structural_region_2", 0.20, 0.12, 0.48, 0.20, children=["structural_region_3", "structural_region_4", "structural_region_5", "structural_region_6"]),
+            _region("structural_region_3", 0.20, 0.12, 0.12, 0.20, parent="structural_region_2"),
+            _region("structural_region_4", 0.32, 0.12, 0.12, 0.20, parent="structural_region_2"),
+            _region("structural_region_5", 0.44, 0.12, 0.12, 0.20, parent="structural_region_2"),
+            _region("structural_region_6", 0.56, 0.12, 0.12, 0.20, parent="structural_region_2"),
+        ],
+    )
+    wall = _object(
+        "wall_cabinet_group_1",
+        "wall_cabinet",
+        ["structural_region_2", "structural_region_3", "structural_region_4", "structural_region_5", "structural_region_6"],
+        {"x": 0.20, "y": 0.12, "width": 0.48, "height": 0.20},
+        region_matches=[
+            {"region_id": "structural_region_2", "role": "whole_object", "model_confidence": 0.98},
+            {"region_id": "structural_region_3", "role": "component", "model_confidence": 0.98},
+            {"region_id": "structural_region_4", "role": "component", "model_confidence": 0.98},
+            {"region_id": "structural_region_5", "role": "component", "model_confidence": 0.98},
+            {"region_id": "structural_region_6", "role": "component", "model_confidence": 0.98},
+        ],
+    )
+    wall["label"] = "WALL UNIT WITH SHELF"
+    wall["evidence"] = ["Labeled as WALL UNIT WITH SHELF"]
+    provider = MockProvider(_scene_with_objects(analysis_id, [wall]))
+
+    scene = asyncio.run(run_semantic_analysis(analysis_id, provider=provider, settings=settings))
+    group = next(obj for obj in scene.objects if obj.object_type == "wall_cabinet")
+
+    assert group.mapping_topology == "adjacent_horizontal"
+    assert group.bbox_source == "opencv_region_union"
+    assert group.visibility == "visible"
+    assert round(group.bbox.x, 4) == 0.20
+    assert round(group.bbox.width, 4) == 0.48
+    assert [item.region_id for item in group.component_bboxes] == [
+        "structural_region_3",
+        "structural_region_4",
+        "structural_region_5",
+        "structural_region_6",
+    ]
+    wall_modules = [
+        obj
+        for obj in json.loads((settings.processed_directory / analysis_id / "scene_plan.json").read_text(encoding="utf-8"))["objects"]
+        if obj["type"] == "wall_cabinet" and obj["role"] not in {"front", "group"}
+    ]
+    assert len(wall_modules) == 4
+
+
+def test_floor_reaching_isolated_rectangle_is_reclassified_as_door(tmp_path):
+    settings = _settings(tmp_path)
+    analysis_id = _prepare_analysis_with_regions(
+        settings,
+        [
+            _region("structural_region_10", 0.08, 0.10, 0.12, 0.82),
+            _region("structural_region_3", 0.28, 0.12, 0.18, 0.20),
+            _region("structural_region_12", 0.28, 0.62, 0.18, 0.28),
+        ],
+    )
+    tall = _object("tall_cabinet_1", "tall_cabinet", ["structural_region_10"], {"x": 0.08, "y": 0.10, "width": 0.12, "height": 0.82})
+    tall["label"] = "Tall Cabinet"
+    tall["evidence"] = ["Tall vertical unit on the left side"]
+    wall = _object("wall_cabinet_1", "wall_cabinet", ["structural_region_3"], {"x": 0.28, "y": 0.12, "width": 0.18, "height": 0.20})
+    wall["label"] = "WALL UNIT WITH SHELF"
+    wall["evidence"] = ["Labeled as WALL UNIT WITH SHELF"]
+    base = _object("base_cabinet_1", "base_cabinet", ["structural_region_12"], {"x": 0.28, "y": 0.62, "width": 0.18, "height": 0.28})
+    provider = MockProvider(_scene_with_objects(analysis_id, [tall, wall, base]))
+
+    scene = asyncio.run(run_semantic_analysis(analysis_id, provider=provider, settings=settings))
+    opening = next(obj for obj in scene.objects if obj.id == "tall_cabinet_1")
+    assert opening.object_type == "door"
+    plan = json.loads((settings.processed_directory / analysis_id / "scene_plan.json").read_text(encoding="utf-8"))
+    door = next(obj for obj in plan["objects"] if obj.get("source_semantic_id") == "tall_cabinet_1" or obj["id"] == "tall_cabinet_1")
+    assert door["type"] == "door"
+    assert door["size_3d"]["z"] < 250
+    assert not any(obj["type"] == "tall_cabinet" and obj.get("source_semantic_id") == "tall_cabinet_1" for obj in plan["objects"])
+
+
+def test_framed_elevated_unmatched_region_is_recovered_as_window(tmp_path):
+    settings = _settings(tmp_path)
+    analysis_id = _prepare_analysis_with_regions(
+        settings,
+        [
+            _region("structural_region_1", 0.05, 0.05, 0.90, 0.90, children=["structural_region_3", "structural_region_8", "structural_region_12"]),
+            _region("structural_region_3", 0.28, 0.12, 0.18, 0.20, parent="structural_region_1"),
+            _region("structural_region_8", 0.72, 0.12, 0.14, 0.36, parent="structural_region_1", children=["structural_region_9"]),
+            _region("structural_region_9", 0.74, 0.14, 0.10, 0.32, parent="structural_region_8"),
+            _region("structural_region_12", 0.28, 0.62, 0.18, 0.28, parent="structural_region_1"),
+        ],
+    )
+    wall = _object("wall_cabinet_1", "wall_cabinet", ["structural_region_3"], {"x": 0.28, "y": 0.12, "width": 0.18, "height": 0.20})
+    wall["label"] = "WALL UNIT WITH SHELF"
+    wall["evidence"] = ["Labeled as WALL UNIT WITH SHELF"]
+    base = _object("base_cabinet_1", "base_cabinet", ["structural_region_12"], {"x": 0.28, "y": 0.62, "width": 0.18, "height": 0.28})
+    provider = MockProvider(_scene_with_objects(analysis_id, [wall, base]))
+
+    scene = asyncio.run(run_semantic_analysis(analysis_id, provider=provider, settings=settings))
+    windows = [obj for obj in scene.objects if obj.object_type == "window"]
+    assert windows
+    window = windows[0]
+    assert window.primary_region_id == "structural_region_8"
+    assert window.bbox.width >= 0.12
+    plan = json.loads((settings.processed_directory / analysis_id / "scene_plan.json").read_text(encoding="utf-8"))
+    reconstructed = [obj for obj in plan["objects"] if obj["type"] == "window"]
+    assert reconstructed
+    assert reconstructed[0]["size_3d"]["z"] < 250
+    assert reconstructed[0]["reconstruction_status"] == "ARCHITECTURAL_OPENING"
+

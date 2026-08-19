@@ -38,6 +38,10 @@ Semantic rules:
 - Label unclear elements as unknown and explain why.
 - Visibility must be one of: visible, partially_visible, uncertain, not_visible.
 - Controlled object types are: {object_types}.
+- Interpret architecture before furniture: walls, doors, windows and openings have priority over cabinet inference.
+- A tall floor-reaching rectangle is not automatically a tall cabinet. Combine labels, floor contact, aspect ratio, isolation from cabinet runs, and inner framing before choosing door vs tall_cabinet vs unknown.
+- A framed elevated wall opening is not automatically a wall cabinet. Combine labels, inner/outer frames, elevation above the floor, and independence from a cabinet run before choosing window vs wall_cabinet.
+- Use OCR/drawing labels as strong evidence when geometry agrees (for example WALL UNIT WITH SHELF, BASE UNIT FOR DISHWASHER, SINK UNIT, OVEN), but never let a label override clear architectural geometry.
 - Do not force an incorrect label; use unknown when required.
 - Do not provide design suggestions, style recommendations or image-generation prompts.
 - Do not infer real-world dimensions when scale is missing.

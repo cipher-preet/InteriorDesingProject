@@ -24,6 +24,7 @@ from app.schemas.semantic import (
     semantic_response_schema,
 )
 from app.services.geometry_refinement import GeometryRefinementWorker
+from app.services.scene_planning import generate_scene_artifacts
 from app.services.semantic_prompt import build_semantic_prompt
 from app.services.semantic_validation import SemanticDebugRenderer, SemanticSceneValidator
 from app.services.visual_layout import generate_visual_artifacts
@@ -110,7 +111,44 @@ def _position_from_bbox(bbox: dict) -> dict:
     return {"horizontal": horizontal, "vertical": vertical}
 
 
+def _normalize_model_object(raw_obj: dict) -> dict:
+    """Coerce common null nested fields from model output into schema-safe defaults."""
+    obj = dict(raw_obj)
+    if obj.get("attributes") is None:
+        obj["attributes"] = {"color": None, "material": None, "style": None}
+    bbox = obj.get("bbox")
+    if obj.get("position") is None and isinstance(bbox, dict):
+        obj["position"] = _position_from_bbox(bbox)
+    elif obj.get("position") is None:
+        obj["position"] = {"horizontal": "unknown", "vertical": "unknown"}
+    for field in ("evidence", "region_ids", "region_matches", "component_bboxes"):
+        if obj.get(field) is None:
+            obj[field] = []
+    if obj.get("confidence_components") is None:
+        obj.pop("confidence_components", None)
+    return obj
+
+
+def _normalize_model_objects(objects: list) -> list[dict]:
+    return [_normalize_model_object(obj) for obj in objects if isinstance(obj, dict)]
+
+
+SERVER_COMPUTED_SCENE_FIELDS = (
+    "validation_artifacts",
+    "readiness",
+    "quality",
+    "warning_categories",
+    "measurement_usable",
+)
+
+
 def _normalize_scene_payload(payload: dict, *, analysis_id: str, settings: Settings) -> dict:
+    payload = dict(payload)
+    for field in SERVER_COMPUTED_SCENE_FIELDS:
+        payload.pop(field, None)
+    if isinstance(payload.get("objects"), list):
+        payload["objects"] = _normalize_model_objects(payload["objects"])
+
     if "scene_objects" not in payload:
         return payload
 
@@ -559,8 +597,37 @@ def _finalize_scene(
             },
         )
         raise SemanticValidationError("Visual layout artifact generation failed after semantic validation. See visual_layout_error.json.") from exc
+    try:
+        constraints = _load_json(analysis_dir / "render_constraints.json")
+        from app.schemas.visual_layout import VisualLayoutArtifact
+
+        layout = VisualLayoutArtifact.model_validate(_load_json(analysis_dir / "visual_layout.json"))
+        generate_scene_artifacts(
+            scene=scene,
+            constraints=constraints,
+            layout=layout,
+            gemma_input=gemma_input,
+            output_dir=analysis_dir,
+            settings=settings,
+        )
+    except Exception as exc:
+        logger.exception("Analysis %s failed during scene plan generation", analysis_id)
+        _atomic_write_json(
+            analysis_dir / "scene_plan_error.json",
+            {
+                "analysis_id": analysis_id,
+                "failed_stage": "scene_plan",
+                "error": str(exc),
+                "semantic_scene_preserved": True,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        raise SemanticValidationError("Scene plan generation failed after visual layout. See scene_plan_error.json.") from exc
     scene.validation_artifacts.components_json = f"/files/{scene.analysis_id}/components.json"
     scene.validation_artifacts.visual_layout_json = f"/files/{scene.analysis_id}/visual_layout.json"
+    scene.validation_artifacts.scene_plan_json = f"/files/{scene.analysis_id}/scene_plan.json"
+    scene.validation_artifacts.scene_preview = f"/files/{scene.analysis_id}/scene_preview.jpg"
+    scene.validation_artifacts.scene_preview_front = f"/files/{scene.analysis_id}/scene_preview_front.jpg"
     _atomic_write_json(semantic_path, scene.model_dump(mode="json"))
     return scene
 
@@ -592,12 +659,60 @@ def _ensure_downstream_artifacts(scene: SemanticScene, *, analysis_id: str, gemm
                 },
             )
             raise SemanticValidationError("Visual layout artifact backfill failed. See visual_layout_error.json.") from exc
+    scene_plan_path = analysis_dir / "scene_plan.json"
+    preview_path = analysis_dir / "scene_preview.jpg"
+    front_path = analysis_dir / "scene_preview_front.jpg"
+    needs_scene_plan = not scene_plan_path.exists() or not preview_path.exists() or not front_path.exists()
+    if scene_plan_path.exists() and not needs_scene_plan:
+        try:
+            existing_plan = _load_json(scene_plan_path)
+            if existing_plan.get("planner_version") != settings.scene_plan_version:
+                needs_scene_plan = True
+        except Exception:
+            needs_scene_plan = True
+    if needs_scene_plan:
+        try:
+            from app.schemas.visual_layout import VisualLayoutArtifact
+            from app.services.scene_planning import generate_scene_artifacts
+
+            constraints = _load_json(constraints_path)
+            layout = VisualLayoutArtifact.model_validate(_load_json(layout_path)) if layout_path.exists() else None
+            generate_scene_artifacts(
+                scene=scene,
+                constraints=constraints,
+                layout=layout,
+                gemma_input=gemma_input,
+                output_dir=analysis_dir,
+                settings=settings,
+            )
+        except Exception as exc:
+            logger.exception("Analysis %s failed while backfilling scene plan artifacts", analysis_id)
+            _atomic_write_json(
+                analysis_dir / "scene_plan_error.json",
+                {
+                    "analysis_id": analysis_id,
+                    "failed_stage": "scene_plan_backfill",
+                    "error": str(exc),
+                    "semantic_scene_preserved": True,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            raise SemanticValidationError("Scene plan backfill failed. See scene_plan_error.json.") from exc
     changed = False
     if scene.validation_artifacts.components_json != f"/files/{analysis_id}/components.json":
         scene.validation_artifacts.components_json = f"/files/{analysis_id}/components.json"
         changed = True
     if scene.validation_artifacts.visual_layout_json != f"/files/{analysis_id}/visual_layout.json":
         scene.validation_artifacts.visual_layout_json = f"/files/{analysis_id}/visual_layout.json"
+        changed = True
+    if scene.validation_artifacts.scene_plan_json != f"/files/{analysis_id}/scene_plan.json":
+        scene.validation_artifacts.scene_plan_json = f"/files/{analysis_id}/scene_plan.json"
+        changed = True
+    if scene.validation_artifacts.scene_preview != f"/files/{analysis_id}/scene_preview.jpg":
+        scene.validation_artifacts.scene_preview = f"/files/{analysis_id}/scene_preview.jpg"
+        changed = True
+    if scene.validation_artifacts.scene_preview_front != f"/files/{analysis_id}/scene_preview_front.jpg":
+        scene.validation_artifacts.scene_preview_front = f"/files/{analysis_id}/scene_preview_front.jpg"
         changed = True
     if changed:
         _atomic_write_json(analysis_dir / "semantic_scene.json", scene.model_dump(mode="json"))

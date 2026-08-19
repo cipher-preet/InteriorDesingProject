@@ -191,7 +191,9 @@ def test_layout_infers_depth_repetition_and_relative_size(tmp_path):
     rels = {(rel.subject_id, rel.relation, rel.object_id) for rel in layout.relationships}
 
     assert ("stool_1", "in_front_of", "island_1") in rels
-    assert ("island_1", "larger_than", "refrigerator_1") in rels
+    # Size relationships (larger_than, smaller_than, etc.) are no longer emitted as they add noise
+    # without aiding 3D scene reconstruction. Verify that neighbour ordering still works instead.
+    assert ("stool_1", "aligned_horizontal", "stool_2") in rels or ("stool_2", "aligned_horizontal", "stool_1") in rels
     assert any(group.group_type == "repetition" and group.component_ids == ["stool_1", "stool_2"] for group in layout.groups)
 
 

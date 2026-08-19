@@ -55,7 +55,7 @@ class GeometryRefinementWorker:
         objects = self._group_appliance_towers(objects, scene, gemma_input, calibration, warnings)
         objects = self._group_base_cabinet_modules(objects, calibration, warnings)
         relationships = self._relationships(objects, scene.relationships)
-        readiness = self._readiness(scene, calibration, objects, warnings)
+        readiness = self._readiness(scene, calibration, objects, warnings, gemma_input)
         return {
             "schema_version": "1.0",
             "analysis_id": scene.analysis_id,
@@ -144,8 +144,12 @@ class GeometryRefinementWorker:
                 }
             )
         disconnected = obj.mapping_topology in {"disconnected", "ambiguous"} and obj.object_type in CABINET_GROUP_TYPES and len(components) > 1
+        adjacent_run = obj.mapping_topology in {"adjacent_horizontal", "adjacent_vertical"} and obj.object_type in CABINET_GROUP_TYPES and len(components) > 1
+        keep_separate = disconnected or adjacent_run
         if disconnected:
             warnings.append(f"DISCONNECTED_COMPONENT_GROUP_PRESERVED:{obj.id}")
+        elif adjacent_run:
+            warnings.append(f"CABINET_COMPONENT_RUN_PRESERVED:{obj.id}")
         return {
             "id": obj.id,
             "object_type": obj.object_type,
@@ -154,10 +158,10 @@ class GeometryRefinementWorker:
             "correction": obj.correction.model_dump(mode="json") if obj.correction else None,
             "bbox": _box(obj.bbox),
             "bbox_mm": self._horizontal_mm_box(obj.bbox, calibration),
-            "bbox_mode": "component_group_extent" if disconnected else "solid_bbox",
-            "solid_bbox": not disconnected,
+            "bbox_mode": "component_group_extent" if disconnected else ("module_group_extent" if adjacent_run else "solid_bbox"),
+            "solid_bbox": not keep_separate,
             "components": components,
-            "keep_components_separate": disconnected,
+            "keep_components_separate": keep_separate,
             "depth": self._default_depth(obj.object_type),
             "confidence": obj.final_confidence,
             "source": {
@@ -165,8 +169,9 @@ class GeometryRefinementWorker:
                 "bbox_source": obj.bbox_source,
                 "mapping_topology": obj.mapping_topology,
             },
-            "geometry_source": "model_bbox" if obj.bbox_source == "model_bbox" else "structural_region",
-            "geometry_status": "approximate" if obj.bbox_source == "model_bbox" else ("uncertain" if obj.validation_status == "uncertain" else "validated"),
+            "geometry_source": _geometry_source(obj),
+            "geometry_status": _geometry_status(obj),
+            "geometry_quality": _geometry_quality(obj),
         }
 
     def _canonicalize_objects(self, objects: list[dict[str, Any]], warnings: list[str]) -> list[dict[str, Any]]:
@@ -323,6 +328,9 @@ class GeometryRefinementWorker:
                 "bbox_source": "geometry_refinement_group",
                 "mapping_topology": "module_group",
             },
+            "geometry_source": "structural_region_composite",
+            "geometry_status": "validated_composite",
+            "geometry_quality": "structural",
             "snap": {"applied": False},
         }
         warnings.append(f"BASE_CABINET_MODULES_GROUPED:{group_id}")
@@ -398,7 +406,7 @@ class GeometryRefinementWorker:
             group_bbox = _union_dict_boxes([module["bbox"] for module in modules])
             group_id = _unique_id("appliance_tower_group_1", used_ids, stem="appliance_tower_group")
             used_ids.add(group_id)
-            group_geometry_status = "approximate" if any(item.get("geometry_status") == "approximate" for item in [container, *members]) else "validated"
+            group_geometry_status = "approximate_model_bbox" if any(item.get("geometry_quality") == "approximate" or item.get("geometry_status") in {"approximate", "approximate_model_bbox"} for item in [container, *members]) else "validated_composite"
             group = {
                 "id": group_id,
                 "object_type": "appliance_tower_group",
@@ -495,7 +503,7 @@ class GeometryRefinementWorker:
                 "confidence": round(sum(appliance["confidence"] for appliance in stack) / len(stack), 4),
                 "source": {"semantic_object_id": group_id, "module_semantic_object_ids": [module["id"] for module in modules], "bbox_source": "geometry_refinement_group", "mapping_topology": "appliance_tower"},
                 "geometry_source": "grouped_modules",
-                "geometry_status": "approximate" if any(item.get("geometry_status") == "approximate" for item in stack) else "validated",
+                "geometry_status": "approximate_model_bbox" if any(item.get("geometry_quality") == "approximate" or item.get("geometry_status") in {"approximate", "approximate_model_bbox"} for item in stack) else "validated_composite",
                 "snap": {"applied": False},
             }
             warnings.append(f"APPLIANCE_TOWER_GROUPED:{group_id}")
@@ -532,9 +540,17 @@ class GeometryRefinementWorker:
                     relationships.append({"subject_id": subject["id"], "relation": relation, "object_id": target["id"], "source": "geometry_refinement_worker", "confidence": 0.8})
         return _dedupe_relationships(relationships)
 
-    def _readiness(self, scene: SemanticScene, calibration: HorizontalCalibration, objects: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
+    def _readiness(self, scene: SemanticScene, calibration: HorizontalCalibration, objects: list[dict[str, Any]], warnings: list[str], gemma_input: dict[str, Any] | None = None) -> dict[str, Any]:
         semantic_ready = scene.readiness.semantic.ready if scene.readiness else bool(scene.objects)
-        integrity_blockers = _integrity_blockers(scene, objects, warnings)
+        # Build the set of region IDs now owned by refined objects (includes recovered components)
+        refined_owned_region_ids = {
+            component["region_id"]
+            for obj in objects
+            for component in obj.get("components", [])
+            if component.get("region_id")
+        }
+        structural_regions_dict = {r["id"]: r for r in (gemma_input or {}).get("structural_regions", []) if isinstance(r, dict) and isinstance(r.get("id"), str)} if gemma_input else None
+        integrity_blockers = _integrity_blockers(scene, objects, warnings, refined_owned_region_ids, structural_regions_dict)
         geometry_ready = bool(objects) and not any(obj["bbox_mode"] == "invalid" for obj in objects) and not integrity_blockers
         measurement_ready = calibration.valid
         preview_ready = semantic_ready and geometry_ready and not integrity_blockers
@@ -543,7 +559,7 @@ class GeometryRefinementWorker:
             accurate_blockers.append("HORIZONTAL_CALIBRATION_INVALID")
         if calibration.approximate:
             accurate_blockers.append("HORIZONTAL_CALIBRATION_APPROXIMATE")
-        if any(obj.get("geometry_status") == "approximate" for obj in objects):
+        if any(obj.get("geometry_status") in {"approximate", "approximate_model_bbox"} or obj.get("geometry_quality") == "approximate" for obj in objects):
             accurate_blockers.append("APPROXIMATE_MODEL_BBOX_GEOMETRY")
         if not geometry_ready:
             accurate_blockers.append("GEOMETRY_NOT_READY")
@@ -558,6 +574,44 @@ class GeometryRefinementWorker:
             "preview_rendering": {"ready": preview_ready, "mode": "approximate_preview", "status": "ready" if preview_ready else "not_ready", "blocking_reasons": [] if preview_ready else sorted(set(integrity_blockers or ["SEMANTIC_OR_GEOMETRY_NOT_READY"]))},
             "accurate_rendering": {"ready": accurate_ready, "mode": "dimension_accurate", "status": "ready" if accurate_ready else "blocked", "blocking_reasons": sorted(set(accurate_blockers))},
         }
+
+
+def _geometry_source(obj: Any) -> str:
+    """Return a human-readable geometry source label."""
+    if obj.bbox_source == "model_bbox":
+        return "model_bbox"
+    if obj.bbox_source in {"opencv_region", "opencv_region_union", "opencv_component_consensus"}:
+        if obj.mapping_topology in {"disconnected", "ambiguous"}:
+            return "structural_region_composite"
+        return "structural_region"
+    return "unresolved"
+
+
+def _geometry_status(obj: Any) -> str:
+    """Return the geometry status reflecting actual provenance (not inflated)."""
+    if obj.validation_status == "unmapped" or obj.bbox_source == "gemma_visual":
+        return "unresolved"
+    if obj.bbox_source == "model_bbox":
+        return "approximate_model_bbox"
+    if obj.mapping_topology in {"disconnected", "ambiguous"}:
+        return "validated_composite"
+    if obj.mapping_topology in {"adjacent_horizontal", "adjacent_vertical", "overlapping"}:
+        return "validated_composite"
+    if obj.validation_status == "uncertain":
+        return "uncertain"
+    return "validated_structural"
+
+
+def _geometry_quality(obj: Any) -> str:
+    """Return a geometry_quality label for new consumers while preserving backward compat via geometry_status."""
+    status = _geometry_status(obj)
+    if status in {"validated_structural", "validated_composite"}:
+        return "structural"
+    if status == "approximate_model_bbox":
+        return "approximate"
+    if status == "uncertain":
+        return "uncertain"
+    return "unresolved"
 
 
 def _canonical_object_id(object_id: str) -> str:
@@ -639,22 +693,29 @@ def _canonical_relationship_key(subject_id: str, relation: str, object_id: str) 
     return subject_id, relation, object_id
 
 
-def _integrity_blockers(scene: SemanticScene, objects: list[dict[str, Any]], warnings: list[str]) -> list[str]:
+def _integrity_blockers(scene: SemanticScene, objects: list[dict[str, Any]], warnings: list[str], refined_owned_region_ids: set[str] | None = None, structural_regions: dict[str, dict[str, Any]] | None = None) -> list[str]:
     blockers: list[str] = []
     ids = [obj["id"] for obj in objects]
     if len(ids) != len(set(ids)):
         blockers.append("DUPLICATE_SEMANTIC_IDENTITIES")
     if any("DUPLICATE_SEMANTIC_IDENTITY_CONFLICT" in warning for warning in scene.warnings) or any("DATA_INTEGRITY_DUPLICATE_SEMANTIC_IDENTITY" in warning for warning in warnings):
         blockers.append("DUPLICATE_SEMANTIC_IDENTITIES")
-    if any("REGION_OWNERSHIP_CONFLICT" in warning for warning in scene.warnings):
+    # Only block on ownership conflicts that were NOT successfully repaired.
+    # REGION_OWNERSHIP_CONFLICT_REPAIRED means the validator already resolved it — that is a warning, not a blocker.
+    unresolved_ownership_conflict = any(
+        "REGION_OWNERSHIP_CONFLICT" in warning and "REPAIRED" not in warning
+        for warning in scene.warnings
+    )
+    if unresolved_ownership_conflict:
         blockers.append("CONFLICTING_REGION_OWNERSHIP")
+    # Also check post-validation state: after repair, each region should have exactly one owner
     region_owners: dict[str, list[str]] = {}
     for obj in scene.objects:
         for region_id in obj.region_ids:
             region_owners.setdefault(region_id, []).append(obj.id)
     if any(len(set(owner_ids)) > 1 for owner_ids in region_owners.values()):
         blockers.append("CONFLICTING_REGION_OWNERSHIP")
-    if _render_blocking_unmatched_regions(scene):
+    if _render_blocking_unmatched_regions(scene, refined_owned_region_ids=refined_owned_region_ids, structural_regions=structural_regions):
         blockers.append("UNMATCHED_STRUCTURAL_REGIONS")
     for obj in scene.objects:
         if obj.object_type in {"cooktop", "sink", "faucet"}:
@@ -666,12 +727,52 @@ def _integrity_blockers(scene: SemanticScene, objects: list[dict[str, Any]], war
     return sorted(set(blockers))
 
 
-def _render_blocking_unmatched_regions(scene: SemanticScene) -> list[Any]:
-    return [
-        item
-        for item in scene.unmatched_regions
-        if item.possible_type == "independent_renderable"
-    ]
+_NON_BLOCKING_REGION_TYPES = {"internal_detail", "container", "decorative", "decorative_or_line_detail"}
+
+
+def _render_blocking_unmatched_regions(
+    scene: SemanticScene,
+    *,
+    refined_owned_region_ids: set[str] | None = None,
+    structural_regions: dict[str, dict[str, Any]] | None = None,
+) -> list[Any]:
+    blocking = []
+    for item in scene.unmatched_regions:
+        if item.possible_type in _NON_BLOCKING_REGION_TYPES:
+            continue
+        if item.possible_type != "independent_renderable":
+            continue
+        # If this region was subsequently recovered/absorbed into a refined object, it's no longer blocking
+        if refined_owned_region_ids and item.region_id in refined_owned_region_ids:
+            continue
+        if structural_regions and _unmatched_region_overlaps_mapped_object(item, scene, structural_regions):
+            continue
+        blocking.append(item)
+    return blocking
+
+
+def _unmatched_region_overlaps_mapped_object(
+    item: Any, scene: SemanticScene, structural_regions: dict[str, dict[str, Any]]
+) -> bool:
+    """Return True if the unmatched region substantially overlaps a mapped object bbox."""
+    region = structural_regions.get(item.region_id)
+    if not region:
+        return False
+    r = region["bbox"]
+    item_box = {"x": r["x"], "y": r["y"], "width": r["width"], "height": r["height"]}
+    for obj in scene.objects:
+        obj_box = {"x": obj.bbox.x, "y": obj.bbox.y, "width": obj.bbox.width, "height": obj.bbox.height}
+        if _contains(obj_box, item_box) >= 0.50 or _iou_dict(obj_box, item_box) >= 0.25:
+            return True
+    return False
+
+
+def _iou_dict(a: dict[str, float], b: dict[str, float]) -> float:
+    inter_w = _overlap(a["x"], a["x"] + a["width"], b["x"], b["x"] + b["width"])
+    inter_h = _overlap(a["y"], a["y"] + a["height"], b["y"], b["y"] + b["height"])
+    inter = inter_w * inter_h
+    union = _area(a) + _area(b) - inter
+    return inter / union if union else 0.0
 
 
 def _structural_regions(gemma_input: dict) -> list[dict[str, Any]]:

@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
 
 from app.schemas.analysis import NormalizedBox
 
@@ -136,6 +136,36 @@ class SemanticObject(StrictModel):
     confidence_components: ObjectConfidence = Field(default_factory=ObjectConfidence)
     correction: ObjectCorrection | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_null_nested_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if data.get("attributes") is None:
+            data["attributes"] = {}
+        if data.get("position") is None:
+            data["position"] = {"horizontal": "unknown", "vertical": "unknown"}
+        for field in ("evidence", "region_ids", "region_matches", "component_bboxes"):
+            if data.get(field) is None:
+                data[field] = []
+        if data.get("confidence_components") is None:
+            data.pop("confidence_components", None)
+        return data
+
+    @field_validator("attributes", mode="before")
+    @classmethod
+    def default_attributes(cls, value: Any) -> Any:
+        if value is None:
+            return ObjectAttributes()
+        return value
+
+    @field_validator("confidence_components", mode="before")
+    @classmethod
+    def default_confidence_components(cls, value: Any) -> Any:
+        if value is None:
+            return ObjectConfidence()
+        return value
+
 
 class SemanticRelationship(StrictModel):
     subject_id: str
@@ -234,6 +264,9 @@ class ValidationArtifacts(StrictModel):
     semantic_debug_annotated: str | None = None
     components_json: str | None = None
     visual_layout_json: str | None = None
+    scene_plan_json: str | None = None
+    scene_preview: str | None = None
+    scene_preview_front: str | None = None
 
 
 class SemanticScene(StrictModel):
@@ -251,6 +284,30 @@ class SemanticScene(StrictModel):
     measurement_usable: bool | None = None
     validation_artifacts: ValidationArtifacts = Field(default_factory=ValidationArtifacts)
     model_metadata: ModelMetadata
+
+    @model_validator(mode="before")
+    @classmethod
+    def strip_null_server_computed_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        for field in ("validation_artifacts", "warning_categories"):
+            if data.get(field) is None:
+                data.pop(field, None)
+        return data
+
+    @field_validator("validation_artifacts", mode="before")
+    @classmethod
+    def default_validation_artifacts(cls, value: Any) -> Any:
+        if value is None:
+            return ValidationArtifacts()
+        return value
+
+    @field_validator("warning_categories", mode="before")
+    @classmethod
+    def default_warning_categories(cls, value: Any) -> Any:
+        if value is None:
+            return SemanticWarningCategories()
+        return value
 
     @field_validator("schema_version")
     @classmethod

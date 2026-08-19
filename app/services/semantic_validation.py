@@ -34,7 +34,7 @@ from app.schemas.semantic import (
 FATAL_NUMERIC_FIELDS = {"x", "y", "width", "height", "confidence"}
 BBOX_ROLES = {"whole_object", "component"}
 CONTEXT_ROLES = {"container", "context"}
-MODEL_BBOX_FALLBACK_TYPES = {"sink", "faucet", "cooktop", "countertop", "toe_kick"}
+MODEL_BBOX_FALLBACK_TYPES = {"sink", "faucet", "cooktop", "countertop", "toe_kick", "oven", "dishwasher", "microwave", "hood", "backsplash"}
 SEMANTIC_PROFILES: dict[str, dict[str, Any]] = {
     "cooktop": {"localized": True, "suspicious_relations": {("below", "countertop")}},
     "faucet": {"localized": True},
@@ -45,6 +45,13 @@ SEMANTIC_PROFILES: dict[str, dict[str, Any]] = {
     "refrigerator": {"tall": True},
 }
 RENDER_COMPONENT_TYPES = {"base_cabinet", "wall_cabinet", "tall_cabinet", "open_shelf", "shelf", "refrigerator", "toe_kick", "backsplash"}
+CABINET_TYPES = {"base_cabinet", "wall_cabinet", "tall_cabinet", "corner_cabinet", "drawer"}
+OPENING_TYPES = {"door", "window", "open_space"}
+FLOOR_STANDING_TYPES = {"base_cabinet", "corner_cabinet", "tall_cabinet", "dishwasher", "washing_machine", "refrigerator"}
+OPENING_LABEL_TOKENS = ("door", "window", "opening", "doorway", "passage", "archway", "glazing")
+CABINET_LABEL_TOKENS = ("cabinet", "cupboard", "wardrobe", "pantry", "tall unit", "appliance tower", "oven housing", "wall unit", "base unit")
+WINDOW_LABEL_TOKENS = ("window", "glazing", "fenestration")
+DOOR_LABEL_TOKENS = ("door", "doorway", "passage", "archway")
 
 
 @dataclass
@@ -122,6 +129,9 @@ class SemanticSceneValidator:
         scene.scene.view_type_confidence = _clamp01(scene.scene.view_type_confidence or (0.92 if scene.scene.view_type != "unknown" else 0.0))
 
         valid_objects = self._validate_objects(scene)
+        self._reclassify_architectural_elements(valid_objects, scene.relationships)
+        self._split_openings_from_cabinet_runs(valid_objects)
+        self._recover_architectural_openings(valid_objects)
         scene.objects = valid_objects
         scene.relationships = self._validate_relationships(scene.relationships, valid_objects)
         self._apply_relationship_confidence(scene.objects, scene.relationships)
@@ -207,9 +217,11 @@ class SemanticSceneValidator:
         if _contains(container_box, fixture_box) < 0.50:
             return
         original = _object_prediction(obj)
-        obj.region_matches = [RegionMatch(region_id=match.region_id, role="whole_object", model_confidence=match.model_confidence or obj.confidence) for match in bbox_matches]
-        obj.region_ids = [match.region_id for match in obj.region_matches]
-        obj.primary_region_id = obj.region_ids[0]
+        for match in context_matches:
+            match.role = "container"
+            match.included_in_object_bbox = False
+        obj.primary_region_id = bbox_matches[0].region_id
+        obj.region_ids = [match.region_id for match in bbox_matches]
         obj.correction = ObjectCorrection(original_prediction=original, reason="Localized object was split from its containing surface region.", source="semantic_validator_integrity_repair")
         self.repairs.append({"object_id": obj.id, "repair": "split_localized_object_from_container", "removed_region_ids": [container.region_id]})
         support_type = _support_surface_type(obj.object_type)
@@ -235,17 +247,9 @@ class SemanticSceneValidator:
         ]
         if not nested_pairs:
             return False
-        parent, child = max(nested_pairs, key=lambda pair: _area(boxes[pair[0].region_id]) - _area(boxes[pair[1].region_id]))
-        original = _object_prediction(obj)
-        obj.region_matches = [RegionMatch(region_id=child.region_id, role="whole_object", model_confidence=child.model_confidence or obj.confidence)]
-        obj.region_ids = [child.region_id]
-        obj.primary_region_id = child.region_id
-        obj.correction = ObjectCorrection(original_prediction=original, reason="Localized object was split from its nested parent/container region.", source="semantic_validator_integrity_repair")
-        self.repairs.append({"object_id": obj.id, "repair": "split_localized_object_from_nested_parent", "removed_region_ids": [parent.region_id], "kept_region_ids": [child.region_id]})
-        support_type = _support_surface_type(obj.object_type)
-        if support_type:
-            self._ensure_region_object(scene, object_id=f"{support_type}_1", object_type=support_type, label=support_type, region_id=parent.region_id, source_object=obj)
-        return True
+        # Keep nested matches so topology/confidence penalties remain visible. Geometry
+        # resolution peels the innermost bbox for localized fixtures without dropping evidence.
+        return False
 
     def _ensure_region_object(self, scene: SemanticScene, *, object_id: str, object_type: str, label: str, region_id: str, source_object: SemanticObject) -> SemanticObject:
         occupied = next((obj for obj in scene.objects if obj.id == object_id and region_id not in obj.region_ids), None)
@@ -463,6 +467,7 @@ class SemanticSceneValidator:
         boxes = [_region_box(self.regions[match.region_id]) for match in bbox_matches]
         topology = _classify_topology(boxes, self.settings)
         obj.mapping_topology = topology
+        nested_recovered = False
         if len(boxes) == 1:
             final_bbox = boxes[0]
             obj.bbox_source = "opencv_region"
@@ -474,16 +479,42 @@ class SemanticSceneValidator:
             obj.geometry_type = "composite"
             status = "valid"
         elif topology == "nested":
-            final_bbox = min(boxes, key=_area)
-            obj.bbox_source = "opencv_region" if any(match.role in BBOX_ROLES for match in bbox_matches) else "unresolved"
-            obj.geometry_type = "single"
-            status = "uncertain"
-            object_warnings.append("NESTED_MAPPING_REQUIRES_REVIEW")
-            self._finding("NESTED_MAPPING_REQUIRES_REVIEW", "Nested region mapping was kept but marked uncertain.", "mapping", obj.id)
-            for match in obj.region_matches:
-                if _contains(_region_box(self.regions[match.region_id]), final_bbox) >= self.settings.semantic_region_containment_tolerance and _area(_region_box(self.regions[match.region_id])) > _area(final_bbox):
+            leaf_matches, container_matches = _split_nested_leaf_matches(bbox_matches, self.regions, self.settings)
+            leaf_boxes = [_region_box(self.regions[match.region_id]) for match in leaf_matches]
+            leaf_topology = _classify_topology(leaf_boxes, self.settings) if len(leaf_boxes) > 1 else "single"
+            localized = bool(SEMANTIC_PROFILES.get(obj.object_type, {}).get("localized")) or obj.object_type in MODEL_BBOX_FALLBACK_TYPES
+            run_like = (
+                obj.object_type in CABINET_TYPES
+                and len(leaf_boxes) > 1
+                and leaf_topology in {"adjacent_horizontal", "adjacent_vertical", "overlapping"}
+            )
+            if run_like and not localized:
+                for match in container_matches:
                     match.role = "container"
                     match.included_in_object_bbox = False
+                bbox_matches = leaf_matches
+                boxes = leaf_boxes
+                final_bbox = _union_boxes(leaf_boxes)
+                obj.bbox_source = "opencv_region_union"
+                obj.geometry_type = "composite"
+                obj.mapping_topology = leaf_topology
+                status = "valid"
+                nested_recovered = True
+                object_warnings.append("NESTED_CONTAINER_PEELED_TO_COMPONENT_RUN")
+                self._finding("NESTED_CONTAINER_PEELED_TO_COMPONENT_RUN", "Nested container region was peeled so adjacent component modules keep their run geometry.", "mapping", obj.id)
+                self.repairs.append({"object_id": obj.id, "repair": "peeled_nested_container_to_component_run", "kept_region_ids": [match.region_id for match in leaf_matches]})
+            else:
+                final_bbox = min(boxes, key=_area)
+                obj.bbox_source = "opencv_region" if any(match.role in BBOX_ROLES for match in bbox_matches) else "unresolved"
+                obj.geometry_type = "single"
+                status = "uncertain"
+                object_warnings.append("NESTED_MAPPING_REQUIRES_REVIEW")
+                self._finding("NESTED_MAPPING_REQUIRES_REVIEW", "Nested region mapping was kept but marked uncertain.", "mapping", obj.id)
+                for match in obj.region_matches:
+                    if _contains(_region_box(self.regions[match.region_id]), final_bbox) >= self.settings.semantic_region_containment_tolerance and _area(_region_box(self.regions[match.region_id])) > _area(final_bbox):
+                        match.role = "container"
+                        match.included_in_object_bbox = False
+                boxes = [final_bbox]
         else:
             final_bbox = obj.bbox
             obj.bbox_source = "unresolved"
@@ -513,10 +544,10 @@ class SemanticSceneValidator:
         obj.source_geometry_confidence = self._source_geometry_confidence(reliable_boxes)
         obj.validation_status = status
         penalties = list(object_warnings)
-        if topology in {"nested", "disconnected", "ambiguous"}:
-            penalties.append(f"TOPOLOGY_{topology.upper()}")
+        if topology in {"nested", "disconnected", "ambiguous"} and not nested_recovered:
+            penalties.append(f"TOPOLOGY_{obj.mapping_topology.upper()}")
             obj.visibility = "uncertain" if obj.visibility == "visible" else obj.visibility
-            obj.uncertainty_reason = obj.uncertainty_reason or f"Region mapping topology is {topology}."
+            obj.uncertainty_reason = obj.uncertainty_reason or f"Region mapping topology is {obj.mapping_topology}."
         self._set_confidence(obj, penalties)
 
     def _semantic_plausibility(self, obj: SemanticObject, object_warnings: list[str]) -> None:
@@ -635,6 +666,242 @@ class SemanticSceneValidator:
         for object_id, obj in by_id.items():
             obj.relationship_confidence = _avg(scores[object_id]) if scores[object_id] else 1.0
             self._set_confidence(obj, [*obj.confidence_components.penalty_reasons, *penalties[object_id]])
+
+    def _reclassify_architectural_elements(self, objects: list[SemanticObject], relationships: list[SemanticRelationship] | None = None) -> None:
+        by_id = {obj.id: obj for obj in objects}
+        appliance_hosts: set[str] = set()
+        for rel in relationships or []:
+            subject = by_id.get(rel.subject_id)
+            target = by_id.get(rel.object_id)
+            if subject is None or target is None:
+                continue
+            if rel.relation in {"inside", "contained_in", "embedded_in", "part_of"} and subject.object_type in {"microwave", "oven"}:
+                appliance_hosts.add(target.id)
+            if rel.relation in {"contains"} and target.object_type in {"microwave", "oven"}:
+                appliance_hosts.add(subject.id)
+        skip_types = OPENING_TYPES | MODEL_BBOX_FALLBACK_TYPES | {"refrigerator", "dishwasher", "washing_machine", "hood", "backsplash", "toe_kick"}
+        for obj in objects:
+            if obj.object_type in skip_types or obj.id in appliance_hosts:
+                continue
+            if obj.object_type not in CABINET_TYPES | {"unknown"}:
+                continue
+            scores = self._architecture_scores(obj.bbox, obj.label, obj.object_type, objects, region_id=obj.primary_region_id, evidence=obj.evidence)
+            winner, winner_score = max(scores.items(), key=lambda item: item[1])
+            cabinet_score = max(scores["tall_cabinet"], scores["wall_cabinet"], scores["base_cabinet"])
+            if winner not in OPENING_TYPES:
+                continue
+            margin = winner_score - cabinet_score
+            strong = winner_score >= 0.5 and margin >= 0.08
+            if obj.object_type in CABINET_TYPES | {"unknown"} and strong:
+                self._retype_architectural_object(obj, winner, scores, f"{winner} evidence {winner_score:.2f} outweighed cabinet evidence {cabinet_score:.2f}")
+
+    def _split_openings_from_cabinet_runs(self, objects: list[SemanticObject]) -> None:
+        created: list[SemanticObject] = []
+        used_ids = {obj.id for obj in objects}
+        for obj in objects:
+            if obj.object_type not in {"wall_cabinet", "tall_cabinet"} or len(obj.component_bboxes) < 2:
+                continue
+            kept: list[ComponentBBox] = []
+            extracted = False
+            for component in obj.component_bboxes:
+                scores = self._architecture_scores(component.bbox, obj.label, obj.object_type, objects, region_id=component.region_id, evidence=obj.evidence)
+                if scores["window"] >= 0.55 and scores["window"] >= scores["wall_cabinet"] + 0.12:
+                    window = self._make_opening_object("window", component.region_id, component.bbox, used_ids, reason="Component in a cabinet run has stronger window evidence than cabinet evidence.")
+                    created.append(window)
+                    used_ids.add(window.id)
+                    extracted = True
+                    self.repairs.append({"object_id": window.id, "repair": "split_window_from_cabinet_run", "from_id": obj.id, "region_id": component.region_id})
+                    continue
+                if scores["door"] >= 0.55 and scores["door"] >= max(scores["tall_cabinet"], scores["wall_cabinet"]) + 0.12:
+                    door = self._make_opening_object("door", component.region_id, component.bbox, used_ids, reason="Component in a cabinet run has stronger door evidence than cabinet evidence.")
+                    created.append(door)
+                    used_ids.add(door.id)
+                    extracted = True
+                    self.repairs.append({"object_id": door.id, "repair": "split_door_from_cabinet_run", "from_id": obj.id, "region_id": component.region_id})
+                    continue
+                kept.append(component)
+            if not extracted or not kept:
+                continue
+            obj.component_bboxes = kept
+            obj.region_ids = [item.region_id for item in kept]
+            obj.primary_region_id = obj.region_ids[0]
+            obj.bbox = _union_boxes([item.bbox for item in kept])
+            obj.bbox_source = "opencv_region_union" if len(kept) > 1 else "opencv_region"
+            obj.mapping_topology = _classify_topology([item.bbox for item in kept], self.settings)
+            obj.geometry_type = "composite" if len(kept) > 1 else "single"
+            obj.region_matches = [match for match in obj.region_matches if match.region_id in set(obj.region_ids) or match.role in CONTEXT_ROLES]
+            self._finding("CABINET_RUN_OPENING_SPLIT", f"Architectural opening modules were split out of {obj.id}.", "mapping", obj.id)
+        objects.extend(created)
+
+    def _recover_architectural_openings(self, objects: list[SemanticObject]) -> None:
+        matched = {region_id for obj in objects for region_id in obj.region_ids}
+        used_ids = {obj.id for obj in objects}
+        created: list[SemanticObject] = []
+        for region_id, region in sorted(self.regions.items()):
+            if region_id in matched:
+                continue
+            box = _region_box(region)
+            area = _area(box)
+            if area < 0.01 or area >= 0.25:
+                continue
+            descendants = _region_descendant_ids(region_id, self.regions)
+            if descendants and any(child_id in matched for child_id in descendants):
+                continue
+            if any(_contains(obj.bbox, box) >= 0.85 for obj in objects if obj.object_type not in OPENING_TYPES):
+                continue
+            scores = self._architecture_scores(box, region_id, "unknown", objects, region_id=region_id)
+            winner, winner_score = max(((key, scores[key]) for key in ("door", "window")), key=lambda item: item[1])
+            cabinet_score = max(scores["tall_cabinet"], scores["wall_cabinet"], scores["base_cabinet"])
+            inner_frame = _has_inner_frame(region_id, self.regions)
+            door_like = box.height / max(box.width, 0.0001) >= 1.8 and box.width <= 0.28
+            if winner == "window" and not inner_frame:
+                continue
+            if winner == "door" and not door_like:
+                continue
+            if winner_score < 0.55 or winner_score < cabinet_score + 0.1:
+                continue
+            opening = self._make_opening_object(winner, region_id, box, used_ids, reason=f"Unmatched structural region recovered as {winner} from architectural evidence {winner_score:.2f}.")
+            created.append(opening)
+            used_ids.add(opening.id)
+            matched.add(region_id)
+            for child_id in _child_region_ids(region_id, self.regions):
+                matched.add(child_id)
+            self.repairs.append({"object_id": opening.id, "repair": "recovered_architectural_opening", "region_id": region_id})
+            self._finding("ARCHITECTURAL_OPENING_RECOVERED", f"Recovered {winner} from unmatched region {region_id}.", "semantic", opening.id)
+        objects.extend(created)
+
+    def _retype_architectural_object(self, obj: SemanticObject, new_type: str, scores: dict[str, float], reason: str) -> None:
+        original = _object_prediction(obj)
+        obj.object_type = new_type
+        if any(token in _normalize_text(obj.label) for token in CABINET_LABEL_TOKENS):
+            obj.label = new_type
+        obj.correction = ObjectCorrection(original_prediction=original, reason=reason, source="semantic_validator_architecture")
+        obj.evidence = [*(obj.evidence or []), reason]
+        obj.validation_status = "repaired"
+        self.repairs.append({"object_id": obj.id, "repair": "reclassified_architectural_opening", "from_object_type": original["object_type"], "to_object_type": new_type, "scores": scores})
+        self._finding("ARCHITECTURAL_OPENING_RECLASSIFIED", reason, "semantic", obj.id)
+
+    def _make_opening_object(self, object_type: str, region_id: str, box: NormalizedBox, used_ids: set[str], *, reason: str) -> SemanticObject:
+        object_id = _next_available_id(f"{object_type}_1", used_ids)
+        child_ids = _child_region_ids(region_id, self.regions)
+        components = [ComponentBBox(region_id=region_id, bbox=box)]
+        for child_id in child_ids:
+            child_box = _region_box(self.regions[child_id])
+            if _contains(box, child_box) >= 0.8:
+                components.append(ComponentBBox(region_id=child_id, bbox=child_box))
+        matches = [RegionMatch(region_id=item.region_id, role="whole_object" if item.region_id == region_id else "component", model_confidence=0.8, included_in_object_bbox=True) for item in components]
+        return SemanticObject(
+            id=object_id,
+            object_type=object_type,
+            label=object_type,
+            visibility="visible",
+            confidence=0.72,
+            region_ids=[item.region_id for item in components],
+            primary_region_id=region_id,
+            region_matches=matches,
+            bbox=box,
+            bbox_source="opencv_region",
+            geometry_type="single" if len(components) == 1 else "composite",
+            mapping_topology="nested" if len(components) > 1 else "single",
+            component_bboxes=components,
+            position=_position_from_bbox(box),
+            evidence=[reason],
+            validation_status="repaired",
+            semantic_confidence=0.72,
+            final_confidence=0.68,
+            correction=ObjectCorrection(original_prediction={"id": region_id, "object_type": "unknown"}, reason=reason, source="semantic_validator_architecture"),
+        )
+
+    def _architecture_scores(
+        self,
+        box: NormalizedBox,
+        label: str,
+        object_type: str,
+        objects: list[SemanticObject],
+        *,
+        region_id: str | None = None,
+        evidence: list[str] | None = None,
+    ) -> dict[str, float]:
+        text = " ".join([_normalize_text(label), _normalize_text(object_type), *(_normalize_text(item) for item in evidence or [])])
+        floor_line = max((item.bbox.y + item.bbox.height for item in objects), default=0.94)
+        floor_line = max(floor_line, 0.90)
+        bottom = box.y + box.height
+        near_floor = bottom >= floor_line - 0.08
+        elevated = box.y <= 0.45 and bottom <= floor_line - 0.18
+        aspect = box.height / max(box.width, 0.0001)
+        tall = box.height >= 0.50
+        inner_frame = bool(region_id) and _has_inner_frame(region_id, self.regions)
+        isolated = not _horizontally_adjacent_to_types(box, objects, FLOOR_STANDING_TYPES, gap=0.03, min_overlap=0.35)
+        wall_neighbors = _same_band_neighbors(box, objects, {"wall_cabinet", "open_shelf", "shelf"})
+        base_below = _support_below(box, objects, FLOOR_STANDING_TYPES - {"tall_cabinet", "refrigerator"})
+        scores = {"door": 0.0, "window": 0.0, "tall_cabinet": 0.0, "wall_cabinet": 0.0, "base_cabinet": 0.0}
+        if near_floor:
+            scores["door"] += 0.32
+            scores["tall_cabinet"] += 0.22
+            scores["base_cabinet"] += 0.12
+            scores["window"] -= 0.28
+            scores["wall_cabinet"] -= 0.35
+        if elevated:
+            scores["window"] += 0.28
+            scores["wall_cabinet"] += 0.22
+            scores["door"] -= 0.18
+            scores["tall_cabinet"] -= 0.12
+        if tall:
+            scores["door"] += 0.18
+            scores["tall_cabinet"] += 0.16
+        if aspect >= 2.0:
+            scores["door"] += 0.22
+            scores["tall_cabinet"] += 0.08
+        if 0.7 <= aspect <= 1.8 and elevated:
+            scores["window"] += 0.16
+            scores["wall_cabinet"] += 0.12
+        if inner_frame:
+            scores["window"] += 0.28
+            scores["door"] += 0.08
+            scores["wall_cabinet"] -= 0.18
+            scores["tall_cabinet"] -= 0.12
+        if isolated and near_floor:
+            scores["door"] += 0.16
+            scores["tall_cabinet"] -= 0.12
+        if wall_neighbors:
+            scores["wall_cabinet"] += 0.18
+            if elevated and abs(box.height - wall_neighbors[0].bbox.height) <= 0.04:
+                scores["wall_cabinet"] += 0.12
+                scores["window"] -= 0.08
+            elif elevated and box.height >= wall_neighbors[0].bbox.height * 1.25:
+                scores["window"] += 0.16
+                scores["wall_cabinet"] -= 0.08
+        if base_below:
+            scores["wall_cabinet"] += 0.22
+            scores["window"] -= 0.16
+            scores["base_cabinet"] += 0.08
+        if not base_below and elevated:
+            scores["window"] += 0.12
+        if any(token in text for token in DOOR_LABEL_TOKENS):
+            scores["door"] += 0.3
+        if any(token in text for token in WINDOW_LABEL_TOKENS):
+            scores["window"] += 0.3
+        if any(token in text for token in CABINET_LABEL_TOKENS):
+            if "wall unit" in text or "wall cabinet" in text:
+                scores["wall_cabinet"] += 0.28
+            elif "base unit" in text or "base cabinet" in text:
+                scores["base_cabinet"] += 0.28
+            else:
+                scores["tall_cabinet"] += 0.22
+                scores["wall_cabinet"] += 0.08
+        if object_type == "door":
+            scores["door"] += 0.35
+        if object_type == "window":
+            scores["window"] += 0.35
+        if object_type == "tall_cabinet":
+            scores["tall_cabinet"] += 0.12
+        if object_type == "wall_cabinet":
+            scores["wall_cabinet"] += 0.12
+        if _contains_appliance(box, objects):
+            scores["tall_cabinet"] += 0.35
+            scores["door"] -= 0.3
+            scores["window"] -= 0.3
+        return {key: round(max(0.0, value), 4) for key, value in scores.items()}
 
     def _finalize_unmatched(self, scene: SemanticScene) -> None:
         valid_region_ids = set(self.regions)
@@ -918,8 +1185,17 @@ def _draw_box(draw: ImageDraw.ImageDraw, bbox: NormalizedBox, image_width: int, 
     y1 = int(round(bbox.y * image_height))
     x2 = int(round((bbox.x + bbox.width) * image_width))
     y2 = int(round((bbox.y + bbox.height) * image_height))
-    for offset in range(width_px):
-        draw.rectangle((x1 + offset, y1 + offset, x2 - offset, y2 - offset), outline=color)
+    left, right = min(x1, x2), max(x1, x2)
+    top, bottom = min(y1, y2), max(y1, y2)
+    if right <= left:
+        right = left + 1
+    if bottom <= top:
+        bottom = top + 1
+    for offset in range(max(1, width_px)):
+        if right - offset <= left + offset or bottom - offset <= top + offset:
+            draw.rectangle((left, top, right, bottom), outline=color)
+            break
+        draw.rectangle((left + offset, top + offset, right - offset, bottom - offset), outline=color)
 
 
 def _draw_label(draw: ImageDraw.ImageDraw, bbox: NormalizedBox, image_width: int, image_height: int, text: str, color: tuple[int, int, int]) -> None:
@@ -1160,14 +1436,30 @@ def _region_integrity_blockers(scene: SemanticScene, regions: dict[str, dict[str
     return sorted(set(blockers))
 
 
+_NON_BLOCKING_REGION_TYPES = {"internal_detail", "container", "decorative", "decorative_or_line_detail"}
+
+
 def _render_blocking_unmatched_regions(scene: SemanticScene, regions: dict[str, dict[str, Any]]) -> list[UnmatchedRegion]:
-    return [
-        item
-        for item in scene.unmatched_regions
-        if item.region_id in regions
-        and item.possible_type == "independent_renderable"
-        and not _children_sufficiently_cover_region(item.region_id, scene, regions)
-    ]
+    blocking = []
+    for item in scene.unmatched_regions:
+        if item.region_id not in regions:
+            continue
+        if item.possible_type in _NON_BLOCKING_REGION_TYPES:
+            continue
+        if item.possible_type != "independent_renderable":
+            continue
+        if _children_sufficiently_cover_region(item.region_id, scene, regions):
+            continue
+        # Additional: if it overlaps a mapped object significantly it is not truly independent
+        region = regions.get(item.region_id)
+        if region:
+            box = _region_box(region)
+            for obj in scene.objects:
+                if _contains(obj.bbox, box) >= 0.55 or _iou(obj.bbox, box) >= 0.30:
+                    break
+            else:
+                blocking.append(item)
+    return blocking
 
 
 def _internal_detail_owner_id(region_id: str, scene: SemanticScene, regions: dict[str, dict[str, Any]]) -> str | None:
@@ -1185,19 +1477,53 @@ def _internal_detail_owner_id(region_id: str, scene: SemanticScene, regions: dic
         return None
     region_box = _region_box(region)
     for obj in scene.objects:
-        if obj.object_type in RENDER_COMPONENT_TYPES and _contains(obj.bbox, region_box) >= 0.95:
+        if obj.object_type in RENDER_COMPONENT_TYPES and _contains(obj.bbox, region_box) >= 0.90:
+            return obj.id
+    # Looser containment check for any mapped object
+    for obj in scene.objects:
+        if _contains(obj.bbox, region_box) >= 0.80:
             return obj.id
     return None
 
 
 def _classify_unmatched_region(region_id: str, scene: SemanticScene, regions: dict[str, dict[str, Any]]) -> str:
     region = regions.get(region_id, {})
-    if region.get("parent_region_id"):
-        return "internal_detail"
+    parent_id = region.get("parent_region_id")
+    if parent_id:
+        parent_owned = any(parent_id in obj.region_ids for obj in scene.objects)
+        parent_box = _region_box(regions[parent_id]) if parent_id in regions else None
+        scene_container = parent_box is not None and _area(parent_box) >= 0.40
+        if parent_owned and not scene_container:
+            return "internal_detail"
+        if not scene_container and not parent_owned:
+            owner = _internal_detail_owner_id(region_id, scene, regions)
+            if owner:
+                return "internal_detail"
     if _children_sufficiently_cover_region(region_id, scene, regions):
         return "container"
     box = _region_box(region)
     if _area(box) <= 0.003 or box.height <= 0.025 or box.width <= 0.025:
+        return "decorative"
+    # Check whether this region is largely contained within or substantially overlaps a mapped object
+    for obj in scene.objects:
+        if _contains(obj.bbox, box) >= 0.65:
+            return "internal_detail"
+        if _iou(obj.bbox, box) >= 0.40:
+            return "internal_detail"
+    # Check whether it is a child-like sub-region of any structural region that is already mapped
+    matched_region_ids = {rid for obj in scene.objects for rid in obj.region_ids}
+    for matched_rid in matched_region_ids:
+        matched_region = regions.get(matched_rid, {})
+        if not matched_region:
+            continue
+        matched_box = _region_box(matched_region)
+        if _contains(matched_box, box) >= 0.65:
+            return "internal_detail"
+    # Aspect ratio / size heuristics suggesting internal detail (thin line, handle, divider)
+    aspect = box.width / max(box.height, 0.0001)
+    if aspect >= 6.0 or aspect <= 0.17:
+        return "decorative_or_line_detail"
+    if _area(box) <= 0.008:
         return "decorative"
     return "independent_renderable"
 
@@ -1209,6 +1535,8 @@ def _unmatched_region_reason(possible_type: str) -> str:
         return "Non-renderable internal detail"
     if possible_type == "decorative":
         return "Decorative or very small detail region"
+    if possible_type == "decorative_or_line_detail":
+        return "Thin line or decorative detail region; non-blocking"
     return "Unresolved independent renderable structural region"
 
 
@@ -1313,3 +1641,104 @@ def _source_warning_code(code: str) -> str:
 def _append_unique(items: list[str], value: str) -> None:
     if value not in items:
         items.append(value)
+
+
+def _normalize_text(value: str | None) -> str:
+    return " ".join(str(value or "").lower().replace("_", " ").replace("-", " ").split())
+
+
+def _split_nested_leaf_matches(matches: list[RegionMatch], regions: dict[str, dict[str, Any]], settings: Settings) -> tuple[list[RegionMatch], list[RegionMatch]]:
+    boxes = {match.region_id: _region_box(regions[match.region_id]) for match in matches}
+    containers: list[RegionMatch] = []
+    leaves: list[RegionMatch] = []
+    for match in matches:
+        box = boxes[match.region_id]
+        contains_other = any(
+            other.region_id != match.region_id
+            and _contains(box, boxes[other.region_id]) >= settings.semantic_region_containment_tolerance
+            and _area(box) > _area(boxes[other.region_id])
+            for other in matches
+        )
+        if contains_other:
+            containers.append(match)
+        else:
+            leaves.append(match)
+    if not leaves:
+        return matches, []
+    return leaves, containers
+
+
+def _child_region_ids(region_id: str, regions: dict[str, dict[str, Any]]) -> list[str]:
+    return [child_id for child_id, region in regions.items() if region.get("parent_region_id") == region_id]
+
+
+def _has_inner_frame(region_id: str, regions: dict[str, dict[str, Any]]) -> bool:
+    parent = regions.get(region_id)
+    if not parent:
+        return False
+    parent_box = _region_box(parent)
+    for child_id in _child_region_ids(region_id, regions):
+        child_box = _region_box(regions[child_id])
+        if _contains(parent_box, child_box) < 0.85:
+            continue
+        inset_x = (child_box.x - parent_box.x) >= 0.002 and (parent_box.x + parent_box.width) - (child_box.x + child_box.width) >= 0.002
+        inset_y = (child_box.y - parent_box.y) >= 0.002 and (parent_box.y + parent_box.height) - (child_box.y + child_box.height) >= 0.002
+        if inset_x and inset_y and _area(child_box) >= _area(parent_box) * 0.35:
+            return True
+    return False
+
+
+def _horizontally_adjacent_to_types(box: NormalizedBox, objects: list[SemanticObject], types: set[str], *, gap: float, min_overlap: float) -> bool:
+    for obj in objects:
+        if obj.object_type not in types:
+            continue
+        other = obj.bbox
+        if other is box:
+            continue
+        vertical = _axis_overlap(box.y, box.y + box.height, other.y, other.y + other.height) / max(min(box.height, other.height), 0.0001)
+        if vertical < min_overlap:
+            continue
+        left_gap = other.x - (box.x + box.width)
+        right_gap = box.x - (other.x + other.width)
+        nearest = min(abs(left_gap) if left_gap >= -0.01 else 10.0, abs(right_gap) if right_gap >= -0.01 else 10.0)
+        if nearest <= gap:
+            return True
+    return False
+
+
+def _same_band_neighbors(box: NormalizedBox, objects: list[SemanticObject], types: set[str]) -> list[SemanticObject]:
+    neighbors: list[SemanticObject] = []
+    for obj in objects:
+        if obj.object_type not in types:
+            continue
+        other = obj.bbox
+        if abs(other.y - box.y) > 0.05 or abs(other.height - box.height) > 0.12:
+            continue
+        if _iou(box, other) >= 0.6:
+            continue
+        gap = min(abs(other.x - (box.x + box.width)), abs(box.x - (other.x + other.width)))
+        if gap <= 0.08:
+            neighbors.append(obj)
+    return neighbors
+
+
+def _support_below(box: NormalizedBox, objects: list[SemanticObject], types: set[str]) -> SemanticObject | None:
+    for obj in objects:
+        if obj.object_type not in types:
+            continue
+        other = obj.bbox
+        if other.y + 0.02 < box.y + box.height:
+            continue
+        overlap = _axis_overlap(box.x, box.x + box.width, other.x, other.x + other.width) / max(min(box.width, other.width), 0.0001)
+        if overlap >= 0.55 and other.y - (box.y + box.height) <= 0.28:
+            return obj
+    return None
+
+
+def _contains_appliance(box: NormalizedBox, objects: list[SemanticObject]) -> bool:
+    for obj in objects:
+        if obj.object_type not in {"microwave", "oven"}:
+            continue
+        if _contains(box, obj.bbox) >= 0.55:
+            return True
+    return False

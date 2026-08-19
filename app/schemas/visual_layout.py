@@ -9,7 +9,7 @@ from app.schemas.analysis import NormalizedBox, NormalizedPoint
 
 Status = Literal["passed", "passed_with_warnings", "needs_review", "failed"]
 GeometrySource = Literal["matched_region", "matched_region_union", "model_bbox", "unresolved", "inferred"]
-RelationshipSource = Literal["semantic_scene", "geometry_inference", "role_inference", "grouping_inference", "mixed"]
+RelationshipSource = Literal["semantic_scene", "semantic_inverse", "geometry_inference", "role_inference", "grouping_inference", "mixed"]
 
 
 class StrictModel(BaseModel):
@@ -155,6 +155,9 @@ class LayoutRelationship(StrictModel):
         "adjacent_to",
         "connected_to",
         "contained_in",
+        "contains",
+        "on",
+        "embedded_in",
         "supports",
         "mounted_above",
         "larger_than",

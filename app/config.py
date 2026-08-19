@@ -93,7 +93,7 @@ class Settings(BaseSettings):
     measurement_min_usable_confidence: float = 0.50
     semantic_repair_enabled: bool = False
     semantic_max_repair_attempts: int = 1
-    semantic_validator_version: str = "semantic-validator-v1.1"
+    semantic_validator_version: str = "semantic-validator-v1.2"
     geometry_refinement_version: str = "geometry-refinement-v1.0"
     geometry_snap_edge_tolerance: float = 0.01
     geometry_snap_adjacency_tolerance: float = 0.02
@@ -109,6 +109,56 @@ class Settings(BaseSettings):
     geometry_default_depth_open_shelf_mm: int = 300
     geometry_default_depth_toe_kick_mm: int = 75
     geometry_default_depth_generic_mm: int = 450
+    geometry_default_depth_cooktop_mm: int = 520
+    geometry_default_depth_oven_mm: int = 560
+    geometry_default_depth_microwave_mm: int = 450
+    geometry_default_depth_hood_mm: int = 400
+    geometry_default_depth_sink_mm: int = 420
+    scene_plan_schema_version: str = "1.0"
+    scene_plan_version: str = "scene-plan-v1.6"
+    scene_plan_default_room_height_mm: int = 2700
+    scene_plan_default_room_width_mm: int = 3600
+    scene_plan_wall_thickness_mm: int = 20
+    scene_plan_countertop_overhang_mm: int = 25
+    scene_plan_countertop_side_overhang_mm: int = 20
+    scene_plan_projection_position_tolerance_mm: int = 80
+    scene_plan_projection_size_tolerance_mm: int = 80
+    scene_plan_toe_kick_recess_mm: int = 50
+    scene_plan_cooktop_inset_mm: int = 40
+    scene_plan_embedded_appliance_inset_mm: int = 20
+    scene_plan_min_cabinet_depth_mm: int = 250
+    scene_plan_cooktop_thickness_mm: int = 50
+    scene_plan_countertop_thickness_mm: int = 40
+    scene_plan_faucet_width_mm: int = 28
+    scene_plan_faucet_height_mm: int = 180
+    scene_plan_faucet_depth_mm: int = 28
+    scene_plan_toe_kick_max_height_mm: int = 150
+    scene_plan_shelf_thickness_mm: int = 22
+    scene_plan_door_thickness_mm: int = 20
+    scene_plan_front_detail_depth_mm: int = 12
+    scene_plan_enable_front_details: bool = True
+    scene_plan_front_merge_gap_mm: int = 30
+    scene_plan_front_width_similarity: float = 0.2
+    scene_plan_run_align_tolerance_mm: int = 90
+    scene_plan_corner_return_width_mm: int = 180
+    scene_plan_corner_return_extra_depth_mm: int = 400
+    scene_plan_projection_gap_tolerance_mm: int = 80
+    scene_plan_preview_width: int = 1400
+    scene_plan_preview_height: int = 900
+    scene_plan_max_correction_passes: int = 3
+    scene_plan_opening_depth_mm: int = 80
+    scene_plan_sink_basin_depth_mm: int = 180
+    scene_plan_work_gap_mm: int = 450
+    scene_plan_filler_depth_mm: int = 20
+    scene_plan_unknown_depth_mm: int = 120
+    scene_plan_base_floor_snap_mm: int = 80
+    scene_plan_opening_isolation_gap_mm: int = 80
+    scene_plan_min_structural_score: float = 0.45
+    scene_plan_min_cabinet_run_completeness: float = 0.6
+    scene_plan_min_object_recall: float = 0.7
+    scene_plan_debug_overlay: bool = False
+    geometry_default_depth_door_mm: int = 80
+    geometry_default_depth_window_mm: int = 80
     visual_layout_component_schema_version: str = "1.0"
     visual_layout_schema_version: str = "1.0"
     visual_layout_supported_component_types: str = (
@@ -234,10 +284,60 @@ class Settings(BaseSettings):
             "geometry_default_depth_open_shelf_mm",
             "geometry_default_depth_toe_kick_mm",
             "geometry_default_depth_generic_mm",
+            "geometry_default_depth_cooktop_mm",
+            "geometry_default_depth_oven_mm",
+            "geometry_default_depth_microwave_mm",
+            "geometry_default_depth_hood_mm",
+            "geometry_default_depth_sink_mm",
+            "scene_plan_default_room_height_mm",
+            "scene_plan_default_room_width_mm",
+            "scene_plan_wall_thickness_mm",
+            "scene_plan_countertop_overhang_mm",
+            "scene_plan_countertop_side_overhang_mm",
+            "scene_plan_projection_position_tolerance_mm",
+            "scene_plan_projection_size_tolerance_mm",
+            "scene_plan_toe_kick_recess_mm",
+            "scene_plan_cooktop_inset_mm",
+            "scene_plan_embedded_appliance_inset_mm",
+            "scene_plan_min_cabinet_depth_mm",
+            "scene_plan_cooktop_thickness_mm",
+            "scene_plan_countertop_thickness_mm",
+            "scene_plan_faucet_width_mm",
+            "scene_plan_faucet_height_mm",
+            "scene_plan_faucet_depth_mm",
+            "scene_plan_toe_kick_max_height_mm",
+            "scene_plan_shelf_thickness_mm",
+            "scene_plan_door_thickness_mm",
+            "scene_plan_front_detail_depth_mm",
+            "scene_plan_front_merge_gap_mm",
+            "scene_plan_run_align_tolerance_mm",
+            "scene_plan_corner_return_width_mm",
+            "scene_plan_corner_return_extra_depth_mm",
+            "scene_plan_projection_gap_tolerance_mm",
+            "scene_plan_preview_width",
+            "scene_plan_preview_height",
+            "scene_plan_max_correction_passes",
+            "scene_plan_opening_depth_mm",
+            "scene_plan_sink_basin_depth_mm",
+            "scene_plan_work_gap_mm",
+            "scene_plan_filler_depth_mm",
+            "scene_plan_unknown_depth_mm",
+            "scene_plan_base_floor_snap_mm",
+            "scene_plan_opening_isolation_gap_mm",
+            "geometry_default_depth_door_mm",
+            "geometry_default_depth_window_mm",
         ]
         for field_name in depth_fields:
             if getattr(self, field_name) <= 0:
                 raise ValueError(f"{field_name} must be positive")
+        if not 0 <= self.scene_plan_min_structural_score <= 1:
+            raise ValueError("scene_plan_min_structural_score must be between 0 and 1")
+        if not 0 <= self.scene_plan_min_cabinet_run_completeness <= 1:
+            raise ValueError("scene_plan_min_cabinet_run_completeness must be between 0 and 1")
+        if not 0 <= self.scene_plan_min_object_recall <= 1:
+            raise ValueError("scene_plan_min_object_recall must be between 0 and 1")
+        if not 0 < self.scene_plan_front_width_similarity <= 1:
+            raise ValueError("scene_plan_front_width_similarity must be between 0 and 1")
         return self
 
     @property

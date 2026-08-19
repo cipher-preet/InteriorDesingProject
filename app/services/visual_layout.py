@@ -29,9 +29,9 @@ logger = logging.getLogger(__name__)
 
 SEMANTIC_RELATION_MAP = {
     "inside": "contained_in",
-    "contains": "supports",
-    "on": "supports",
-    "embedded_in": "contained_in",
+    "contains": "contains",
+    "on": "on",
+    "embedded_in": "embedded_in",
     "mounted_above": "mounted_above",
     "above": "above",
     "below": "below",
@@ -39,6 +39,29 @@ SEMANTIC_RELATION_MAP = {
     "right_of": "right_of",
     "adjacent_to": "adjacent_to",
     "overlaps": "overlaps",
+}
+
+# Mapping from semantic relation to valid inverse relations.
+# The inverse is only added when it is logically correct and does not
+# contradict the source relation.
+SEMANTIC_INVERSE_MAP: dict[str, tuple[str, str]] = {
+    # "A on B" implies "B supports A" (not "A supports B")
+    "on": ("object_id", "supports"),
+    # "A embedded_in B" implies "B contains A"
+    "embedded_in": ("object_id", "contains"),
+    # "A contains B" implies "B contained_in A"
+    "contains": ("object_id", "contained_in"),
+    # "A inside B" implies "B contains A"
+    "inside": ("object_id", "contains"),
+}
+
+# Pairs of mutually-exclusive relation labels. If both directions exist, drop the weaker one.
+INCOMPATIBLE_RELATION_PAIRS: set[frozenset[str]] = {
+    frozenset({"on", "supports"}),
+    frozenset({"contained_in", "contains"}),
+    frozenset({"above", "below"}),
+    frozenset({"left_of", "right_of"}),
+    frozenset({"embedded_in", "contains"}),
 }
 COUNTER_RELATIONS = {"left_of": "right_of", "right_of": "left_of", "above": "below", "below": "above"}
 CABINET_TYPES = {"base_cabinet", "wall_cabinet", "tall_cabinet", "corner_cabinet", "drawer", "toe_kick"}
@@ -287,6 +310,9 @@ class VisualLayoutPlanner:
     ) -> list[LayoutRelationship]:
         relationships: list[LayoutRelationship] = []
         by_id = {component.component_id: component for component in components}
+        # Track strongly-asserted (subject, object) pairs from semantic scene so geometry
+        # inference cannot introduce contradictory relationships.
+        strong_pairs: dict[tuple[str, str], str] = {}
         for rel in sorted(scene.relationships, key=lambda item: (item.subject_id, item.relation, item.object_id)):
             mapped = SEMANTIC_RELATION_MAP.get(rel.relation)
             if not mapped or rel.subject_id not in by_id or rel.object_id not in by_id or rel.subject_id == rel.object_id:
@@ -313,11 +339,43 @@ class VisualLayoutPlanner:
                     warnings=rel_warnings,
                 )
             )
+            strong_pairs[(rel.subject_id, rel.object_id)] = mapped
+            strong_pairs[(rel.object_id, rel.subject_id)] = _opposite_relation(mapped)
+            # Emit logically correct inverse relation
+            inv_spec = SEMANTIC_INVERSE_MAP.get(rel.relation)
+            if inv_spec:
+                _inv_side, inv_relation = inv_spec
+                inv_subject = rel.object_id
+                inv_object = rel.subject_id
+                if inv_subject != inv_object and inv_subject in by_id and inv_object in by_id:
+                    inv_confidence = round(confidence * 0.9, 4)
+                    relationships.append(
+                        LayoutRelationship(
+                            relationship_id=_relationship_id(inv_subject, inv_relation, inv_object, "semantic_inverse"),
+                            subject_id=inv_subject,
+                            relation=inv_relation,
+                            object_id=inv_object,
+                            confidence=inv_confidence,
+                            source="semantic_inverse",
+                            evidence=["inverse_of_semantic_scene.relationship"],
+                        )
+                    )
+                    strong_pairs[(inv_subject, inv_object)] = inv_relation
+                    strong_pairs[(inv_object, inv_subject)] = _opposite_relation(inv_relation)
         resolved = [component for component in components if component.bbox]
         if len(resolved) <= self.settings.visual_layout_max_pairwise_components:
-            relationships.extend(self._geometry_relationships(resolved))
-            relationships.extend(self._role_depth_relationships(resolved))
-            relationships.extend(self._size_relationships(resolved))
+            geo_rels = self._geometry_relationships(resolved)
+            # Filter out geometry inferences that contradict stronger semantic relationships
+            geo_rels = [
+                r for r in geo_rels
+                if not _contradicts_strong_pair(r, strong_pairs)
+            ]
+            relationships.extend(geo_rels)
+            role_rels = self._role_depth_relationships(resolved)
+            role_rels = [r for r in role_rels if not _contradicts_strong_pair(r, strong_pairs)]
+            relationships.extend(role_rels)
+            # Size relationships (larger_than, smaller_than, etc.) are omitted —
+            # they add noise without contributing to 3D scene reconstruction.
         return _dedupe_relationships(relationships)
 
     def _semantic_geometry_conflict(self, relation: str, subject: VisualComponent, target: VisualComponent) -> bool:
@@ -499,23 +557,33 @@ def _neighbours(component: VisualComponent, components: list[VisualComponent], s
 def _pair_relationships(left: VisualComponent, right: VisualComponent, settings: Settings) -> list[LayoutRelationship]:
     assert left.bbox and right.bbox
     rels: list[LayoutRelationship] = []
-    if _iou(left.bbox, right.bbox) >= settings.visual_layout_overlap_threshold:
-        rels.append(_layout_rel(left.component_id, "overlaps", right.component_id, 0.82, "geometry_inference", ["bbox_overlap"]))
+    is_adjacent = _is_adjacent(left.bbox, right.bbox, settings)
+    has_containment = _contains(right.bbox, left.bbox) >= 0.85 or _contains(left.bbox, right.bbox) >= 0.85
+    has_significant_overlap = _iou(left.bbox, right.bbox) >= settings.visual_layout_overlap_threshold
+    # Alignment — useful for reconstruction, emit for all pairs
     if _aligned_horizontal(left.bbox, right.bbox, settings):
         rels.append(_layout_rel(left.component_id, "aligned_horizontal", right.component_id, 0.82, "geometry_inference", ["center_y_or_edges_aligned"]))
     if _aligned_vertical(left.bbox, right.bbox, settings):
         rels.append(_layout_rel(left.component_id, "aligned_vertical", right.component_id, 0.82, "geometry_inference", ["center_x_or_edges_aligned"]))
-    if _is_adjacent(left.bbox, right.bbox, settings):
+    # Adjacency — emit for adjacent pairs only
+    if is_adjacent:
         rels.append(_layout_rel(left.component_id, "adjacent_to", right.component_id, 0.8, "geometry_inference", ["small_normalized_gap"]))
         if left.type in CABINET_TYPES and right.type in CABINET_TYPES:
             rels.append(_layout_rel(left.component_id, "connected_to", right.component_id, 0.78, "geometry_inference", ["cabinet_adjacency"]))
-    order = _dominant_order(left.bbox, right.bbox)
-    if order:
-        rels.append(_layout_rel(left.component_id, order, right.component_id, 0.72, "geometry_inference", ["center_ordering"]))
+    # Ordering (left_of/right_of/above/below) — only emit for adjacent or overlapping pairs
+    # to avoid producing O(n²) redundant global orderings
+    if is_adjacent or has_significant_overlap or has_containment:
+        order = _dominant_order(left.bbox, right.bbox)
+        if order:
+            rels.append(_layout_rel(left.component_id, order, right.component_id, 0.72, "geometry_inference", ["center_ordering"]))
+    # Containment
     if _contains(right.bbox, left.bbox) >= 0.85:
         rels.append(_layout_rel(left.component_id, "contained_in", right.component_id, 0.86, "geometry_inference", ["bbox_containment"]))
     elif _contains(left.bbox, right.bbox) >= 0.85:
-        rels.append(_layout_rel(left.component_id, "supports", right.component_id, 0.76, "geometry_inference", ["bbox_containment"]))
+        # Only emit "supports" if left is plausibly a container for right
+        # (i.e., left is larger and right is a fixture/appliance inside it)
+        if _area(left.bbox) > _area(right.bbox) * 1.5:
+            rels.append(_layout_rel(left.component_id, "supports", right.component_id, 0.76, "geometry_inference", ["bbox_containment"]))
     return rels
 
 
@@ -590,6 +658,35 @@ def _cabinet_run_groups(components: list[VisualComponent], settings: Settings) -
             groups.append(LayoutGroup(group_id=f"cabinet_run_{index}", group_type="cabinet_run", component_ids=component_ids, bbox=_union_boxes([item.bbox for item in run]), confidence=0.8, source="grouping_inference"))
             index += 1
     return groups
+
+
+_OPPOSITE_RELATIONS: dict[str, str] = {
+    "on": "supports",
+    "supports": "on",
+    "contained_in": "contains",
+    "contains": "contained_in",
+    "embedded_in": "contains",
+    "above": "below",
+    "below": "above",
+    "left_of": "right_of",
+    "right_of": "left_of",
+    "mounted_above": "supports",
+}
+
+
+def _opposite_relation(relation: str) -> str:
+    return _OPPOSITE_RELATIONS.get(relation, f"inverse_{relation}")
+
+
+def _contradicts_strong_pair(rel: LayoutRelationship, strong_pairs: dict[tuple[str, str], str]) -> bool:
+    """Return True if a geometry-inferred relation contradicts a strongly-asserted semantic relation."""
+    strong = strong_pairs.get((rel.subject_id, rel.object_id))
+    if strong and strong != rel.relation:
+        # Check if the relations are incompatible
+        for pair in INCOMPATIBLE_RELATION_PAIRS:
+            if rel.relation in pair and strong in pair:
+                return True
+    return False
 
 
 def _layout_rel(subject_id: str, relation: str, object_id: str, confidence: float, source: str, evidence: list[str]) -> LayoutRelationship:

@@ -133,7 +133,8 @@ def test_model_bbox_only_thin_object_is_preview_renderable_not_accurate(tmp_path
 
     assert sink["components"] == []
     assert sink["geometry_source"] == "model_bbox"
-    assert sink["geometry_status"] == "approximate"
+    assert sink["geometry_status"] == "approximate_model_bbox"
+    assert sink["geometry_quality"] == "approximate"
     assert constraints["readiness"]["preview_rendering"]["ready"] is True
     assert constraints["readiness"]["accurate_rendering"]["ready"] is False
     assert "APPROXIMATE_MODEL_BBOX_GEOMETRY" in constraints["readiness"]["accurate_rendering"]["blocking_reasons"]
@@ -217,7 +218,7 @@ def test_appliance_tower_groups_only_contained_or_aligned_appliances(tmp_path):
 
     assert len(groups) == 1
     assert [module["id"] for module in groups[0]["modules"]] == ["tall_cabinet_1", "microwave_1", "oven_1"]
-    assert groups[0]["geometry_status"] == "approximate"
+    assert groups[0]["geometry_status"] == "approximate_model_bbox"
     assert "oven_2" in remaining_ids
 
 
@@ -368,7 +369,9 @@ def test_appliance_tower_groups_aligned_appliances_with_frame_regions_not_far_ca
     assert {"structural_region_14", "structural_region_16", "structural_region_17", "structural_region_18"}.issubset({component["region_id"] for component in group["components"]})
 
 
-def test_geometry_readiness_blocks_on_integrity_warnings(tmp_path):
+def test_geometry_readiness_is_not_blocked_by_repaired_ownership_conflict(tmp_path):
+    """A successfully repaired ownership conflict must not block geometry or preview readiness.
+    The repair warning is recorded as history but ownership is resolved, so the scene is valid."""
     worker = GeometryRefinementWorker(settings=_settings(tmp_path))
     scene = _scene(
         [_obj("sink_1", "sink", 0.2, 0.2, 0.2, 0.2)],
@@ -377,8 +380,22 @@ def test_geometry_readiness_blocks_on_integrity_warnings(tmp_path):
 
     constraints = worker.build_render_constraints(scene=scene, gemma_input=_gemma_input())
 
+    assert constraints["readiness"]["geometry"]["ready"] is True
+    assert constraints["readiness"]["preview_rendering"]["ready"] is True
+    assert "CONFLICTING_REGION_OWNERSHIP" not in constraints["readiness"]["geometry"]["blocking_reasons"]
+
+
+def test_geometry_readiness_blocks_on_unresolved_ownership_conflict(tmp_path):
+    """An unresolved ownership conflict (without REPAIRED suffix) must still block geometry readiness."""
+    worker = GeometryRefinementWorker(settings=_settings(tmp_path))
+    scene = _scene(
+        [_obj("sink_1", "sink", 0.2, 0.2, 0.2, 0.2)],
+        warnings=["REGION_OWNERSHIP_CONFLICT:sink_1"],
+    )
+
+    constraints = worker.build_render_constraints(scene=scene, gemma_input=_gemma_input())
+
     assert constraints["readiness"]["geometry"]["ready"] is False
-    assert constraints["readiness"]["preview_rendering"]["ready"] is False
     assert "CONFLICTING_REGION_OWNERSHIP" in constraints["readiness"]["geometry"]["blocking_reasons"]
 
 
